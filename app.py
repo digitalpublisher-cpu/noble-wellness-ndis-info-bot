@@ -23,7 +23,7 @@ from retrieval import load_kb, retrieve
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "Noble Wellness — NDIS Info Bot"
-MODEL_NAME = "gemini-2.0-flash"  # Free-tier Gemini model. If it errors, try "gemini-2.0-flash".
+MODEL_NAME = "gemini-3.5-flash-lite"  # Free-tier Gemini model. If it errors, try "gemini-2.0-flash".
 FREE_QUESTIONS_BEFORE_PROMPT = 3
 
 SUBSTACK_URL = "https://travisbourke.substack.com/subscribe"
@@ -231,8 +231,7 @@ def answer_question(question):
                 f"- {c['title']}: {c['source_url']}" for c in chunks
             )
             answer += f"\n\n**Sources:**\n{sources}"
-    except Exception as e:
-        print(f"Gemini error: {e}", flush=True)
+    except Exception:
       
         answer = (
             "Sorry — I hit a problem reaching the answer service just now. "
