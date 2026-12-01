@@ -23,7 +23,7 @@ from retrieval import load_kb, retrieve
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "Noble Wellness — NDIS Info Bot"
-MODEL_NAME = "gemini-3-flash"  # Free-tier Gemini model. If it errors, try "gemini-2.0-flash".
+MODEL_NAME = "gemini-2.0-flash"  # Free-tier Gemini model. If it errors, try "gemini-2.0-flash".
 FREE_QUESTIONS_BEFORE_PROMPT = 3
 
 SUBSTACK_URL = "https://travisbourke.substack.com/subscribe"
