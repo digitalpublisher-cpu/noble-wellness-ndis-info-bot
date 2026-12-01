@@ -231,7 +231,9 @@ def answer_question(question):
                 f"- {c['title']}: {c['source_url']}" for c in chunks
             )
             answer += f"\n\n**Sources:**\n{sources}"
-    except Exception:
+    except Exception as e:
+        print(f"Gemini error: {e}", flush=True)
+      
         answer = (
             "Sorry — I hit a problem reaching the answer service just now. "
             "Please try again in a moment, or check ndis.gov.au, or call "
