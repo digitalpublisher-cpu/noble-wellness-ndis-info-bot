@@ -13,6 +13,7 @@ variable for local runs). Get a free key at Google AI Studio
 """
 
 import os
+import re
 
 import streamlit as st
 
@@ -23,7 +24,7 @@ from retrieval import load_kb, retrieve
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "Noble Wellness — NDIS Info Bot"
-MODEL_NAME = "gemini-3.5-flash-lite"  # Free-tier Gemini model. If it errors, try "gemini-2.0-flash".
+MODEL_NAME = "gemini-3.5-flash-lite"  # Preferred free-tier Gemini model (see self-healing note below).
 FREE_QUESTIONS_BEFORE_PROMPT = 3
 
 SUBSTACK_URL = "https://travisbourke.substack.com/subscribe"
@@ -176,6 +177,110 @@ def get_client(api_key):
     return genai.Client(api_key=api_key)
 
 
+# ---------------------------------------------------------------------------
+# Self-healing model resolution — Google retires Gemini models without
+# warning (gemini-2.5-flash started returning 404 in Dec 2026). Instead
+# of the bot breaking until someone edits MODEL_NAME and redeploys, the
+# app heals itself: on a model-not-found error it asks Google which
+# Flash models exist right now (models.list, free) and retries with the
+# newest stable one. The model that answers is cached in session state
+# for the rest of the visit. Never use the "gemini-flash-latest" alias —
+# it only exists on the v1beta API and 404s on the stable v1 API this
+# app uses.
+# ---------------------------------------------------------------------------
+
+MODEL_FALLBACKS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3-flash")
+
+_FLASH_MODEL_RE = re.compile(r"^models/gemini-(\d+)\.(\d+)-flash(-lite)?$")
+
+
+def _is_model_not_found(exc):
+    """True when the API says the model itself is not found (retired)."""
+    if getattr(exc, "code", None) == 404:
+        return True
+    text = str(exc).lower()
+    return "404" in text and "not found" in text
+
+
+def _is_ga_flash_model(name):
+    """True for a generally-available (non-preview) Gemini Flash model."""
+    if not isinstance(name, str):
+        return False
+    if any(bad in name for bad in ("preview", "exp", "thinking")):
+        return False
+    return bool(_FLASH_MODEL_RE.match(name))
+
+
+def _flash_model_key(name):
+    """Sort key: newest version first; full flash before lite on ties."""
+    match = _FLASH_MODEL_RE.match(name)
+    major, minor = int(match.group(1)), int(match.group(2))
+    is_lite = 1 if match.group(3) else 0
+    return (major, minor, -is_lite)
+
+
+def _pick_newest_flash_model(client):
+    """Newest GA Flash model from Google's live model list, or None."""
+    try:
+        models = client.models.list()
+    except Exception:
+        return None
+    candidates = [
+        m.name for m in models if _is_ga_flash_model(getattr(m, "name", ""))
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=_flash_model_key, reverse=True)
+    return candidates[0].removeprefix("models/")
+
+
+def resolve_model(client, failed_models):
+    """Next model to try after `failed_models` 404'd, or None.
+
+    Prefers the newest GA Flash model from Google's live list; falls
+    back through MODEL_FALLBACKS when the list cannot be read or is
+    empty. `failed_models` is a set of model names already tried.
+    """
+    live = _pick_newest_flash_model(client)
+    if live and live not in failed_models:
+        return live
+    for name in MODEL_FALLBACKS:
+        if name not in failed_models:
+            return name
+    return None
+
+
+def generate_answer(client, prompt, cache=None):
+    """Generate content, self-healing a retired model name.
+
+    Tries the cached/preferred model first. On a model-not-found
+    error, resolves a replacement and retries, until the candidates
+    run out. The model that answers is cached (in `cache`, normally
+    st.session_state) for the rest of the visit. Other errors are
+    raised straight away. Raises the last error if every candidate
+    fails.
+    """
+    cache = cache if cache is not None else {}
+    model = cache.get("resolved_model") or MODEL_NAME
+    tried = set()
+    last_error = None
+    while model is not None:
+        tried.add(model)
+        try:
+            response = client.models.generate_content(
+                model=model, contents=prompt
+            )
+        except Exception as exc:
+            if not _is_model_not_found(exc):
+                raise
+            last_error = exc
+            model = resolve_model(client, tried)
+            continue
+        cache["resolved_model"] = model
+        return response
+    raise last_error
+
+
 def build_prompt(question, chunks, history):
     """System prompt + retrieved sources + recent history + question."""
     sources_text = "\n\n".join(
@@ -196,29 +301,59 @@ def build_prompt(question, chunks, history):
     )
 
 
+
+def fallback_answer(chunks):
+    """Plain-English answer from the local knowledge base alone.
+
+    Used when the Gemini answer service cannot be reached (quota,
+    retired model, key problem) so visitors still get the sourced
+    information instead of a dead-end error. The chunks are already
+    plain-English summaries of ndis.gov.au pages.
+    """
+    if not chunks:
+        return (
+            "Sorry — I hit a problem reaching the answer service just now, "
+            "and I could not match your question to the NDIS information I "
+            "have. Please check ndis.gov.au, or call the NDIA on "
+            "1800 800 110."
+        )
+    parts = [
+        "My answer service is having a hiccup, so here is the plain-English "
+        "NDIS information that best matches your question:"
+    ]
+    for c in chunks:
+        parts.append(f"**{c['title']}**\n{c['text']}")
+    sources = "\n".join(f"- {c['title']}: {c['source_url']}" for c in chunks)
+    parts.append(f"**Sources:**\n{sources}")
+    parts.append(
+        "General information only — always check ndis.gov.au or call the "
+        "NDIA on 1800 800 110 before making a decision."
+    )
+    return "\n\n".join(parts)
+
+
 def answer_question(question):
     """Append the user's question and the bot's reply to the chat."""
     kb = get_kb()
     st.session_state.messages.append({"role": "user", "content": question})
     st.session_state.question_count += 1
 
+    chunks = retrieve(question, kb, top_n=3)
+
     api_key = get_api_key()
     if not api_key:
         st.session_state.messages.append(
-            {"role": "assistant", "content": NO_KEY_MESSAGE}
+            {"role": "assistant", "content": fallback_answer(chunks)}
         )
         return
 
-    chunks = retrieve(question, kb, top_n=3)
     prompt = build_prompt(
         question, chunks, st.session_state.messages[:-1]
     )
     try:
         with st.spinner("Checking the NDIS information…"):
             client = get_client(api_key)
-            response = client.models.generate_content(
-                model=MODEL_NAME, contents=prompt
-            )
+            response = generate_answer(client, prompt, st.session_state)
         answer = (response.text or "").strip()
         if not answer:
             answer = (
@@ -232,12 +367,7 @@ def answer_question(question):
             )
             answer += f"\n\n**Sources:**\n{sources}"
     except Exception:
-      
-        answer = (
-            "Sorry — I hit a problem reaching the answer service just now. "
-            "Please try again in a moment, or check ndis.gov.au, or call "
-            "the NDIA on 1800 800 110."
-        )
+        answer = fallback_answer(chunks)
     st.session_state.messages.append({"role": "assistant", "content": answer})
 
 
